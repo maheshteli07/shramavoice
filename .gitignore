@@ -19,3 +19,9 @@ temp/
 *.wav
 *.mp3
 *.webm
+*.ogg
+*.m4a
+*.mp4
+*.aac
+*.opus
+*.flac

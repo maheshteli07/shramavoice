@@ -4,7 +4,7 @@ services:
     ports:
       - "5173:5173"
     environment:
-      API_PROXY_TARGET: "http://backend:5000"
+      API_PROXY_TARGET: "${API_PROXY_TARGET:-http://backend:5000}"
     depends_on:
       backend:
         condition: service_healthy
