@@ -53,6 +53,12 @@ const workRecordSchema = new mongoose.Schema(
         notes: {
             type: String,
             default: ""
+        },
+
+        idempotencyKey: {
+            type: String,
+            default: null,
+            sparse: true
         }
     },
     {
@@ -64,6 +70,13 @@ workRecordSchema.index({
     workerId: 1,
     workDate: -1
 });
+
+// Unique compound index for idempotency protection.
+// Only applies when idempotencyKey is not null (sparse).
+workRecordSchema.index(
+    { workerId: 1, idempotencyKey: 1 },
+    { unique: true, sparse: true }
+);
 
 export default mongoose.model(
     "WorkRecord",

@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
+    "test:integration": "node scripts/integration-test.mjs",
     "start": "node src/server.js",
     "dev": "nodemon src/server.js"
   },

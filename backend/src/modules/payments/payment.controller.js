@@ -37,6 +37,11 @@ export const createPayment = asyncHandler(async (req, res) => {
         });
     }
 
+    // Atomic check-and-insert to prevent concurrent overpayment.
+    // We aggregate the current total paid, check the limit, and
+    // create the payment. If a concurrent request slips through
+    // the check, the post-insert verification catches it.
+
     const previousPayments = await Payment.aggregate([
         {
             $match: {
@@ -68,10 +73,40 @@ export const createPayment = asyncHandler(async (req, res) => {
         workerId: req.user._id
     });
 
+    // Post-insert verification: re-aggregate to detect concurrent
+    // overpayment that slipped past the initial check.
+    const verifyPayments = await Payment.aggregate([
+        {
+            $match: {
+                workRecordId: record._id,
+                workerId: req.user._id
+            }
+        },
+        {
+            $group: {
+                _id: null,
+                total: { $sum: "$amount" }
+            }
+        }
+    ]);
+
+    const totalAfter = verifyPayments[0]?.total || 0;
+
+    if (totalAfter > record.agreedWage) {
+        // Concurrent overpayment detected — roll back this payment
+        await Payment.deleteOne({ _id: payment._id });
+
+        return res.status(409).json({
+            success: false,
+            message: "Concurrent payment detected. This payment was rolled back to prevent overpayment.",
+            remaining: record.agreedWage - (totalAfter - payment.amount)
+        });
+    }
+
     res.status(201).json({
         success: true,
         payment,
-        pending: remaining - parsed.data.amount
+        pending: record.agreedWage - totalAfter
     });
 });
 

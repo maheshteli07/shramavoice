@@ -7,7 +7,8 @@ import {
     getVoiceStatus,
     transcribeAudio,
     interpretMessage,
-    generateSpeech
+    generateSpeech,
+    confirmVoiceRecord
 } from "./voice.controller.js";
 
 const router = express.Router();
@@ -47,6 +48,11 @@ router.post(
 router.post(
     "/speak",
     generateSpeech
+);
+
+router.post(
+    "/confirm",
+    confirmVoiceRecord
 );
 
 export default router;
