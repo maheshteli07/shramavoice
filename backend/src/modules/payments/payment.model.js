@@ -34,6 +34,11 @@ const paymentSchema = new mongoose.Schema(
             default: "cash"
         },
 
+        idempotencyKey: {
+            type: String,
+            trim: true
+        },
+
         notes: {
             type: String,
             default: ""
@@ -41,6 +46,14 @@ const paymentSchema = new mongoose.Schema(
     },
     {
         timestamps: true
+    }
+);
+
+paymentSchema.index(
+    { workerId: 1, idempotencyKey: 1 },
+    {
+        unique: true,
+        partialFilterExpression: { idempotencyKey: { $type: "string" } }
     }
 );
 

@@ -2,11 +2,18 @@ import { randomBytes, randomInt } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+    buildReadOnlyVoiceResult,
+    resolveVoiceEmployer
+} from "../../frontend/src/voiceQuery.js";
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(scriptDirectory, "../..");
 const apiBase = (process.env.API_BASE_URL || "http://localhost:5000/api").replace(/\/$/, "");
 const runId = `${Date.now()}-${randomBytes(4).toString("hex")}`;
+const geminiTestDelayMs = Number(process.env.GEMINI_TEST_DELAY_MS || 0);
+const skipGeminiTests = process.env.SKIP_GEMINI_TESTS === "1";
+let lastGeminiTestAt = 0;
 
 function ensure(condition, message) {
     if (!condition) {
@@ -42,8 +49,34 @@ async function request(endpoint, { token, method = "GET", body } = {}) {
     return { status: response.status, payload };
 }
 
+async function interpretForTest(token, text, language) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (Number.isFinite(geminiTestDelayMs) && geminiTestDelayMs > 0 && lastGeminiTestAt) {
+            const delay = geminiTestDelayMs - (Date.now() - lastGeminiTestAt);
+            if (delay > 0) {
+                await new Promise(resolve => setTimeout(resolve, delay));
+            }
+        }
+
+        lastGeminiTestAt = Date.now();
+        const result = await request("/voice/interpret", {
+            token,
+            method: "POST",
+            body: { text, language }
+        });
+        if (result.status !== 503 || attempt === 2) {
+            return result;
+        }
+
+        await new Promise(resolve => setTimeout(resolve, 30_000));
+    }
+
+    throw new Error("Unreachable Gemini test retry state.");
+}
+
 function expectStatus(result, expected, label) {
-    ensure(result.status === expected, `${label}: expected HTTP ${expected}, received ${result.status}`);
+    const detail = result.payload?.message ? ` (${result.payload.message})` : "";
+    ensure(result.status === expected, `${label}: expected HTTP ${expected}, received ${result.status}${detail}`);
     return result.payload;
 }
 
@@ -84,7 +117,7 @@ async function createAccount(name) {
 }
 
 async function prepareBackend() {
-    const result = spawnSync("docker", ["compose", "up", "-d", "--force-recreate", "backend"], {
+    const result = spawnSync("docker", ["compose", "up", "-d", "--build", "--force-recreate", "backend"], {
         cwd: projectRoot,
         stdio: "inherit",
         windowsHide: true
@@ -137,6 +170,56 @@ async function run() {
 
     const profile = expectStatus(await request("/auth/me", { token: first.token }), 200, "Authenticated profile");
     ensure(userId(profile?.user) === userId(first.user), "Profile does not match the authenticated worker.");
+
+    const paymentIntentSamples = [
+        {
+            language: "en",
+            text: "Ramesh paid me another 300 rupees today.",
+            expectedEmployerText: "ramesh"
+        },
+        {
+            language: "hi",
+            text: "रमेश ने आज मुझे 300 रुपये और दिए।",
+            expectedEmployerText: "रमेश"
+        },
+        {
+            language: "kn",
+            text: "ರಮೇಶ್ ಇಂದು ನನಗೆ ಇನ್ನೂ 300 ರೂಪಾಯಿ ಕೊಟ್ಟರು.",
+            expectedEmployerText: "ರಮೇಶ್"
+        }
+    ];
+    if (!skipGeminiTests) {
+        const paymentsBeforeInterpretation = expectStatus(
+            await request("/payments", { token: first.token }),
+            200,
+            "Payment history before interpreting payment requests"
+        ).payments.length;
+
+        for (const sample of paymentIntentSamples) {
+            const interpreted = expectStatus(
+                await interpretForTest(first.token, sample.text, sample.language),
+                200,
+                `${sample.language} payment interpretation`
+            );
+            ensure(interpreted.saved === false, `${sample.language} interpretation should not save a payment.`);
+            ensure(interpreted.result?.intent === "UPDATE_PAYMENT", `${sample.language} input was not classified as UPDATE_PAYMENT.`);
+            const extractedEmployer = String(interpreted.result?.employerName || "").normalize("NFKC").toLocaleLowerCase();
+            const expectedEmployer = sample.expectedEmployerText.normalize("NFKC").toLocaleLowerCase();
+            ensure(extractedEmployer.includes(expectedEmployer), `${sample.language} interpretation did not extract the employer.`);
+            ensure(interpreted.result?.receivedWage === 300, `${sample.language} interpretation did not extract ₹300.`);
+            if (sample.language === "en") {
+                ensure(interpreted.result?.workDate === null, "A payment date was incorrectly treated as the work-record date.");
+            }
+        }
+        const paymentsAfterInterpretation = expectStatus(
+            await request("/payments", { token: first.token }),
+            200,
+            "Payment history after interpreting payment requests"
+        ).payments.length;
+        ensure(paymentsAfterInterpretation === paymentsBeforeInterpretation, "Interpreting a payment request created a payment.");
+    } else {
+        console.log("Gemini interpretation tests skipped by SKIP_GEMINI_TESTS=1.");
+    }
 
     const employerResponse = expectStatus(
         await request("/employers", {
@@ -218,6 +301,123 @@ async function run() {
         "Dashboard totals do not match the test worker's record and payment."
     );
 
+    const readOnlySamples = [
+        { language: "en", text: "How much money is pending?", intent: "GET_PENDING_WAGES" },
+        { language: "en", text: "How much have I earned?", intent: "GET_TOTAL_EARNINGS", earningsType: "agreed" },
+        { language: "en", text: "How much money have I received?", intent: "GET_TOTAL_EARNINGS", earningsType: "received" },
+        { language: "en", text: "How many days have I worked?", intent: "GET_WORKING_DAYS" },
+        { language: "en", text: "Show my work history.", intent: "GET_WORK_HISTORY" },
+        { language: "hi", text: "मेरी कितनी मजदूरी बाकी है?", intent: "GET_PENDING_WAGES" },
+        { language: "kn", text: "ನಾನು ಎಷ್ಟು ದಿನ ಕೆಲಸ ಮಾಡಿದ್ದೇನೆ?", intent: "GET_WORKING_DAYS" }
+    ];
+    const paymentCountBeforeReadOnlyQueries = skipGeminiTests ? 0 : expectStatus(
+        await request("/payments", { token: first.token }),
+        200,
+        "Payment history before read-only voice queries"
+    ).payments.length;
+    const recordIdsBeforeReadOnlyQueries = recordsResponse.records
+        .map(item => item._id)
+        .sort()
+        .join(",");
+
+    if (!skipGeminiTests) {
+        for (const sample of readOnlySamples) {
+            const interpreted = expectStatus(
+                await interpretForTest(first.token, sample.text, sample.language),
+                200,
+                `${sample.language} ${sample.intent} interpretation`
+            );
+            ensure(interpreted.saved === false, `${sample.intent} interpretation should not save a record.`);
+            ensure(interpreted.result?.intent === sample.intent, `${sample.language} input was not classified as ${sample.intent}.`);
+            if (sample.earningsType) {
+                ensure(
+                    interpreted.result?.earningsType === sample.earningsType,
+                    `${sample.text} was not distinguished as ${sample.earningsType} earnings (received ${interpreted.result?.earningsType ?? "null"}).`
+                );
+            }
+        }
+    }
+
+    const readOnlyPaymentsAfter = skipGeminiTests ? paymentCountBeforeReadOnlyQueries : expectStatus(
+        await request("/payments", { token: first.token }),
+        200,
+        "Payment history after read-only voice queries"
+    ).payments.length;
+    ensure(readOnlyPaymentsAfter === paymentCountBeforeReadOnlyQueries, "A read-only voice query created or changed a payment.");
+    if (!skipGeminiTests) {
+        const readOnlyRecordsAfter = expectStatus(
+            await request("/records", { token: first.token }),
+            200,
+            "Work records after read-only voice queries"
+        ).records;
+        ensure(
+            readOnlyRecordsAfter.map(item => item._id).sort().join(",") === recordIdsBeforeReadOnlyQueries,
+            "A read-only voice query created or removed a work record."
+        );
+    }
+
+    const exactEmployerMatch = resolveVoiceEmployer(recordsResponse.records, "Test Employer Updated");
+    ensure(exactEmployerMatch.type === "matched", "Exact employer matching did not select the test employer.");
+    const employerRecords = recordsResponse.records.filter(record =>
+        String(record.employerId?._id || record.employerId) === exactEmployerMatch.employers[0].id
+    );
+    const employerPending = buildReadOnlyVoiceResult({
+        intent: "GET_PENDING_WAGES",
+        records: employerRecords,
+        summary: dashboardResponse.summary,
+        language: "en",
+        employerName: exactEmployerMatch.employers[0].name
+    });
+    ensure(employerPending.data.amountPaise === 30_000, "Employer-specific pending wages were not calculated from work records.");
+
+    const expectedReadOnlyResults = [
+        [buildReadOnlyVoiceResult({ intent: "GET_PENDING_WAGES", records: recordsResponse.records, summary: dashboardResponse.summary, language: "en" }), 30_000],
+        [buildReadOnlyVoiceResult({ intent: "GET_TOTAL_EARNINGS", records: recordsResponse.records, summary: dashboardResponse.summary, earningsType: "agreed", language: "en" }), 80_000],
+        [buildReadOnlyVoiceResult({ intent: "GET_TOTAL_EARNINGS", records: recordsResponse.records, summary: dashboardResponse.summary, earningsType: "received", language: "en" }), 50_000]
+    ];
+    for (const [result, expectedPaise] of expectedReadOnlyResults) {
+        ensure(result.data.amountPaise === expectedPaise, `Read-only wage total should be ${expectedPaise} paise, got ${result.data.amountPaise}.`);
+    }
+    const daysResult = buildReadOnlyVoiceResult({
+        intent: "GET_WORKING_DAYS",
+        records: recordsResponse.records,
+        summary: dashboardResponse.summary,
+        language: "en"
+    });
+    ensure(daysResult.data.count === 1, "Read-only working-day count is incorrect.");
+    const historyResult = buildReadOnlyVoiceResult({
+        intent: "GET_WORK_HISTORY",
+        records: recordsResponse.records,
+        summary: dashboardResponse.summary,
+        language: "en"
+    });
+    ensure(historyResult.data.count === 1 && historyResult.data.records.length === 1, "Read-only work history did not return the test record.");
+
+    const noRecordsResult = buildReadOnlyVoiceResult({
+        intent: "GET_PENDING_WAGES",
+        records: [],
+        summary: { totalPending: 0 },
+        language: "en"
+    });
+    ensure(noRecordsResult.data.kind === "empty" && /work records/i.test(noRecordsResult.response), "Empty work history was not handled explicitly.");
+
+    const ambiguousMatch = resolveVoiceEmployer([
+        { employerId: { _id: "one", name: "Ramesh Masonry" } },
+        { employerId: { _id: "two", name: "Ramesh Electrical" } }
+    ], "Ramesh");
+    ensure(ambiguousMatch.type === "clarify" && ambiguousMatch.employers.length === 2, "Ambiguous employer matching did not require a choice.");
+
+    const spokenAnswer = expectStatus(
+        await request("/voice/speak", {
+            token: first.token,
+            method: "POST",
+            body: { text: employerPending.response, language: "en" }
+        }),
+        200,
+        "Sarvam speech for a verified read-only answer"
+    );
+    ensure(spokenAnswer?.audio, "Sarvam TTS returned no audio for the verified answer.");
+
     const excessivePayment = await request("/payments", {
         token: first.token,
         method: "POST",
@@ -225,14 +425,42 @@ async function run() {
     });
     expectStatus(excessivePayment, 400, "Excessive payment");
 
+    const remainingPaymentBody = {
+        workRecordId: recordId,
+        amount: 30_000,
+        paymentMethod: "upi",
+        idempotencyKey: `integration-payment-${runId}-remaining`
+    };
+    const repeatedPaymentResponses = await Promise.all([
+        request("/payments", {
+            token: first.token,
+            method: "POST",
+            body: remainingPaymentBody
+        }),
+        request("/payments", {
+            token: first.token,
+            method: "POST",
+            body: remainingPaymentBody
+        })
+    ]);
+    ensure(
+        repeatedPaymentResponses.every(result => [200, 201].includes(result.status) && result.payload?.success),
+        "Repeated payment requests did not return successful idempotent responses."
+    );
+    ensure(
+        repeatedPaymentResponses.filter(result => result.status === 201).length === 1 &&
+        repeatedPaymentResponses[0].payload.payment?._id === repeatedPaymentResponses[1].payload.payment?._id,
+        "Repeated payment requests created more than one payment."
+    );
+
     expectStatus(
         await request("/payments", {
             token: first.token,
             method: "POST",
-            body: { workRecordId: recordId, amount: 30_000, paymentMethod: "upi" }
+            body: { ...remainingPaymentBody, amount: 20_000 }
         }),
-        201,
-        "Remaining payment"
+        409,
+        "Idempotency key reused for a different payment"
     );
 
     recordsResponse = expectStatus(await request("/records", { token: first.token }), 200, "Paid work record list");
@@ -408,6 +636,16 @@ async function run() {
         voiceDashboard.summary.totalPending === 70_000,
         "Voice worker dashboard totals are incorrect after voice confirm."
     );
+
+    const ambiguousRecords = expectStatus(
+        await request("/records", { token: voiceWorker.token }),
+        200,
+        "Outstanding records for ambiguous payment selection"
+    ).records.filter(record =>
+        String(record.employerId?._id || record.employerId) === String(voiceEmployerId) &&
+        record.pending > 0
+    );
+    ensure(ambiguousRecords.length === 2, "Ambiguous payment fixture should contain two outstanding records for one employer.");
 
     console.log("Voice confirm endpoint tests passed.");
 

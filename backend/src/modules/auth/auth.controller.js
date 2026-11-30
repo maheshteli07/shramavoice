@@ -143,3 +143,43 @@ export const getProfile = async (req, res) => {
         user: req.user
     });
 };
+
+const languageUpdateSchema = z.object({
+    language: z.enum(["en", "hi", "kn"])
+});
+
+export const updateLanguage = async (req, res) => {
+    try {
+        const parsed = languageUpdateSchema.safeParse(req.body);
+
+        if (!parsed.success) {
+            return res.status(400).json({
+                success: false,
+                message: "Unsupported language"
+            });
+        }
+
+        const user = await User.findByIdAndUpdate(
+            req.user._id,
+            { language: parsed.data.language },
+            { returnDocument: "after" }
+        );
+
+        return res.json({
+            success: true,
+            user: {
+                id: user._id,
+                name: user.name,
+                phone: user.phone,
+                language: user.language,
+                role: user.role
+            }
+        });
+    } catch (error) {
+        console.error(error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Failed to update language"
+        });
+    }
+};

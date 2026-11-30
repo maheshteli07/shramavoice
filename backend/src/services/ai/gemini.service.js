@@ -19,6 +19,7 @@ const intentSchema = z.object({
 
     agreedWage: z.number().min(0).max(1000000).nullable(),
     receivedWage: z.number().min(0).max(1000000).nullable(),
+    earningsType: z.enum(["agreed", "received"]).nullable().optional(),
 
     response: z.string().max(1000)
 });
@@ -66,7 +67,15 @@ Rules:
 - Never invent missing details.
 - Use null for missing fields.
 - Monetary amounts must be in rupees, not paise.
-- Convert explicit relative dates to YYYY-MM-DD.
+- Classify questions about unpaid balances as GET_PENDING_WAGES.
+- Classify questions about work-day counts as GET_WORKING_DAYS, and requests to list past work as GET_WORK_HISTORY.
+- For GET_TOTAL_EARNINGS, set earningsType to "agreed" for agreed wages, including unqualified questions such as "How much have I earned?". Set it to "received" only when asking how much money was actually paid or received. Use null for other intents.
+- GET_PENDING_WAGES, GET_TOTAL_EARNINGS, GET_WORKING_DAYS, and GET_WORK_HISTORY may include employerName when a specific employer is mentioned.
+- For all GET_* intents, do not put financial amounts, balances, or work-day counts in response; the application will calculate and provide verified values.
+- For UPDATE_PAYMENT, put the new payment amount in receivedWage and the employer in employerName.
+- Use workDate only when the worker identifies the date of the work record; a date describing when money was paid is not a work date.
+- Convert explicit relative work dates to YYYY-MM-DD.
+- Understand UPDATE_PAYMENT requests in English, Hindi, and Kannada. Do not treat them as new work records.
 - Do not calculate wage balances.
 - Do not claim that anything has been saved.
 - Ask the worker to verify details before saving.
@@ -75,7 +84,7 @@ Rules:
 
 Return only a JSON object with these fields:
 intent, employerName, workDate, workType,
-hoursWorked, agreedWage, receivedWage, response.
+hoursWorked, agreedWage, receivedWage, earningsType, response.
 
 Worker message:
 ${JSON.stringify(transcript)}
@@ -142,6 +151,10 @@ ${JSON.stringify(transcript)}
 
     if (!parsed.success) {
         throw new Error("Invalid AI response");
+    }
+
+    if (parsed.data.intent === "GET_TOTAL_EARNINGS" && !parsed.data.earningsType) {
+        return { ...parsed.data, earningsType: "agreed" };
     }
 
     return parsed.data;
